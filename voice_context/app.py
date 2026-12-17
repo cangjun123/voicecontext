@@ -25,7 +25,7 @@ from voice_context.input.audio_capture import AudioCapture
 from voice_context.input.clipboard_watcher import ClipboardWatcher
 from voice_context.input.foreground import ForegroundInfo, activate_window, get_foreground_info
 from voice_context.input.hotkeys import HotkeyManager
-from voice_context.llm import LLMComposerClient, LLMError
+from voice_context.llm import LLMComposerClient, LLMError, is_aliyun_model_studio_url
 from voice_context.output.dispatcher import ClipboardWriteResult, OutputDispatcher
 from voice_context.platform.startup import set_startup
 from voice_context.storage.config_store import APP_DIR, ConfigStore
@@ -1005,7 +1005,7 @@ class VoiceContextController(QObject):
                 )
                 return PromptComposeResult(session.transcript.strip(), warning, metadata)
             if use_llm:
-                key = self.secrets.get(SecretStore.key_for("llm", provider))
+                key = self._resolve_llm_api_key(llm_config)
                 client = LLMComposerClient(llm_config, key)
                 session_id = session.id
                 preview_template = template or DEFAULT_TEMPLATES.get(
@@ -1595,11 +1595,33 @@ class VoiceContextController(QObject):
 
         self._submit(task, on_success, on_error)
 
+    def _resolve_llm_api_key(
+        self, llm_config: dict[str, Any], explicit_key: str | None = None
+    ) -> str:
+        if explicit_key is not None:
+            return explicit_key.strip()
+        provider = str(llm_config.get("provider", "openai_compatible"))
+        key_for = (
+            self.secrets.key_for
+            if hasattr(self.secrets, "key_for")
+            else (lambda section, name: f"{section}:{name}:api_key")
+        )
+        stored = (self.secrets.get(key_for("llm", provider)) or "").strip()
+        if stored:
+            return stored
+        if provider == "openai_compatible" and is_aliyun_model_studio_url(
+            str(llm_config.get("base_url", "")),
+            require_https=True,
+        ):
+            return (self.secrets.get(key_for("asr", "aliyun_realtime")) or "").strip()
+        return ""
+
     def _test_llm(self, config: dict, key: str) -> None:
         window = self._settings_window or self.main
+        resolved_key = self._resolve_llm_api_key(config, key)
 
         def task():
-            client = LLMComposerClient(config, key)
+            client = LLMComposerClient(config, resolved_key)
             ref = ReferenceEvent("ref_1", 1000, "example.py", "file")
             return client.rewrite("请检查这里的错误并给出修改", "speech then reference [ref_1]", [ref])
 

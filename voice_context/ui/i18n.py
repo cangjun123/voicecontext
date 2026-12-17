@@ -290,6 +290,12 @@ ZH_CN = {
     "Conflicts with another VoiceContext shortcut": "与另一个 VoiceContext 快捷键冲突",
     "Delete this reference? This action cannot be undone.": "确定删除此引用吗？该操作无法撤销。",
     "Finish or cancel the active voice session before testing the microphone.": "请先结束或取消当前语音会话，再测试麦克风。",
+    "fun-asr-realtime, paraformer-realtime-v2, or qwen3-asr-flash-realtime": "fun-asr-realtime、paraformer-realtime-v2 或 qwen3-asr-flash-realtime",
+    "Comma-separated words (used directly by qwen3-asr-flash-realtime)": "逗号分隔词表（qwen3-asr-flash-realtime 可直接生效）",
+    "vocab-... (VocabularyService) or legacy v1 phrase ID": "vocab-...（百炼热词表 ID）或旧版 v1 词表 ID",
+    "Reference prompt limit": "单条引用发送上限",
+    "Unlimited (send full reference)": "不限制（发送完整引用）",
+    "Aliyun Model Studio URLs auto-complete /compatible-mode/v1 and reuse the Aliyun ASR API key when left blank.": "阿里云百炼域名会自动补全 /compatible-mode/v1，API 密钥留空时自动复用百炼 ASR 密钥。",
 }
 
 

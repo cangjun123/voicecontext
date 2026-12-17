@@ -161,6 +161,146 @@ def test_llm_stream_callback_receives_progressive_text_and_zero_ref_prompt(monke
     assert result == "整理后的完整指令"
     assert streamed == ["整理后的", "整理后的完整指令"]
     assert "do not emit any [ref_n] placeholders" in observed_prompt
+    assert "Timeline:" not in observed_prompt
+    assert "Immutable reference context:" not in observed_prompt
+
+
+def test_oversized_reference_is_truncated_in_llm_prompt_but_fully_materialized_locally(
+    monkeypatch,
+) -> None:
+    from voice_context.core.composer import ComposeOptions, RuleComposer
+    from voice_context.core.session import VoiceSession
+
+    observed_prompt = ""
+
+    def stream(method, url, **kwargs):
+        nonlocal observed_prompt
+        observed_prompt = kwargs["json"]["messages"][1]["content"]
+        return FakeStreamResponse(
+            [
+                {"id": "req-trunc", "model": "coder", "choices": [{"delta": {"content": "分析报错 [ref_1]"}}]},
+                "[DONE]",
+            ]
+        )
+
+    monkeypatch.setattr("voice_context.llm.client.httpx.stream", stream)
+    long_log = "HEAD_MARKER\n" + ("stack frame line\n" * 120) + "TAIL_MARKER"
+    assert len(long_log) > 1500
+
+    session = VoiceSession()
+    session.add_speech("分析这个报错", 0, 900)
+    session.add_reference(long_log, content_type="error", captured_at_ms=500)
+
+    client = LLMComposerClient(
+        {
+            "provider": "openai_compatible",
+            "base_url": "https://host/v1",
+            "model": "coder",
+            "max_reference_prompt_chars": 300,
+        },
+        "key",
+    )
+    composed = RuleComposer().compose(
+        session,
+        ComposeOptions(target="codex_cli", use_llm=True),
+        client,
+    )
+    assert "HEAD_MARKER" in observed_prompt
+    assert "TAIL_MARKER" in observed_prompt
+    assert "... [truncated " in observed_prompt
+    assert len(observed_prompt) < len(long_log)
+    # Local expansion still injects 100% of the original untruncated reference content
+    assert composed == f"分析报错 {long_log}"
+    assert "... [truncated " not in composed
+
+
+@pytest.mark.parametrize(
+    ("raw_base_url", "expected_url"),
+    [
+        (
+            "https://dashscope.aliyuncs.com",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        ),
+        (
+            "dashscope.aliyuncs.com/api/v1",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        ),
+        (
+            "https://llm-workspace.cn-beijing.maas.aliyuncs.com",
+            "https://llm-workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions",
+        ),
+        (
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        ),
+    ],
+)
+def test_aliyun_model_studio_llm_urls_auto_complete_compatible_mode(
+    monkeypatch, raw_base_url: str, expected_url: str
+) -> None:
+    observed: list[str] = []
+
+    def stream(method, url, **kwargs):
+        observed.append(url)
+        return FakeStreamResponse(
+            [
+                {"id": "req-1", "model": "qwen-plus", "choices": [{"delta": {"content": "ok"}}]},
+                "[DONE]",
+            ]
+        )
+
+    monkeypatch.setattr("voice_context.llm.client.httpx.stream", stream)
+    LLMComposerClient(
+        {"provider": "openai_compatible", "base_url": raw_base_url, "model": "qwen-plus"},
+        "sk-test",
+    ).rewrite("你好", "", [])
+    assert observed == [expected_url]
+
+
+def test_custom_http_applies_reference_prompt_limit_and_strict_bailian_host_matching(
+    monkeypatch,
+) -> None:
+    from voice_context.llm import is_aliyun_model_studio_url
+
+    assert is_aliyun_model_studio_url("https://dashscope.aliyuncs.com", require_https=True) is True
+    assert is_aliyun_model_studio_url("https://dashscope-intl.aliyuncs.com", require_https=True) is True
+    assert (
+        is_aliyun_model_studio_url(
+            "https://my-ws.cn-beijing.maas.aliyuncs.com", require_https=True
+        )
+        is True
+    )
+    # Plaintext HTTP and non-Model-Studio aliyuncs domains must not trigger auto key reuse
+    assert is_aliyun_model_studio_url("http://dashscope.aliyuncs.com", require_https=True) is False
+    assert (
+        is_aliyun_model_studio_url(
+            "https://dashscope-bucket.oss-cn-beijing.aliyuncs.com", require_https=True
+        )
+        is False
+    )
+    assert is_aliyun_model_studio_url("http://[", require_https=True) is False
+
+    observed_body: dict = {}
+
+    def post(url, **kwargs):
+        observed_body.update(kwargs["json"])
+        return FakeResponse({"task": "Use [ref_1]"})
+
+    monkeypatch.setattr("voice_context.llm.client.httpx.post", post)
+    long_content = "START_" + ("x" * 900) + "_END"
+    ref = ReferenceEvent("ref_1", 10, long_content)
+    result = LLMComposerClient(
+        {
+            "provider": "custom_http",
+            "base_url": "https://custom.example/compose",
+            "max_reference_prompt_chars": 200,
+        }
+    ).rewrite("check", "timeline", [ref])
+    assert result == "Use [ref_1]"
+    sent_ref_content = observed_body["references"][0]["content"]
+    assert "... [truncated " in sent_ref_content
+    assert len(sent_ref_content) < len(long_content)
+    assert ref.content == long_content
 
 
 def test_openai_root_urls_gain_v1_prefix(monkeypatch, tmp_path) -> None:

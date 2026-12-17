@@ -6,6 +6,9 @@ hiddenimports = [
     "keyboard",
     "mouse",
     "dashscope.audio.asr",
+    "dashscope.audio.qwen_omni",
+    "dashscope.audio.qwen_omni.omni_realtime",
+    "websocket",
 ]
 
 local_asr_excludes = [

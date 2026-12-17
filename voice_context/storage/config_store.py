@@ -74,6 +74,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "polish": True,
         "preserve_chinese": True,
         "skip_without_references": True,
+        "max_reference_prompt_chars": 1000,
         "custom_headers": {},
     },
     "prompt": {

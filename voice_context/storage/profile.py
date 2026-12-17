@@ -9,7 +9,7 @@ from pathlib import Path
 
 from keyring.errors import KeyringError
 
-from .config_store import APP_DIR, ConfigStore
+from .config_store import APP_DIR, DEFAULT_CONFIG, ConfigStore, deep_merge, normalize_config
 from .secrets import SecretStore
 
 PROFILE_FILES = ("config.json", "history.sqlite3")
@@ -33,7 +33,8 @@ def read_settings_bundle(path: Path) -> tuple[dict, dict[str, str]]:
     secrets = payload.get("secrets", {})
     if not isinstance(settings, dict) or not isinstance(secrets, dict):
         raise ProfileError("The settings file is malformed.")
-    return settings, {str(k): str(v) for k, v in secrets.items() if isinstance(v, str)}
+    merged = normalize_config(deep_merge(DEFAULT_CONFIG, settings))
+    return merged, {str(k): str(v) for k, v in secrets.items() if isinstance(v, str)}
 
 
 def write_settings_bundle(path: Path, settings: dict, secrets: dict[str, str]) -> Path:

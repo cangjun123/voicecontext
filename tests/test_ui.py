@@ -615,3 +615,83 @@ def test_runtime_language_retranslation_switches_both_ways(qtbot) -> None:
     assert window.copy_button.text() == "保存并复制"
     assert tray.start_action.text() == "开始听取"
     set_language("en")
+
+
+def test_settings_llm_test_reuses_unsaved_aliyun_asr_key_for_dashscope(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    set_language("en")
+    monkeypatch.setattr(
+        "voice_context.ui.settings_window.HotkeyManager.availability",
+        staticmethod(lambda _text: (True, "")),
+    )
+    config = ConfigStore(tmp_path / "config.json")
+    config.set("asr.provider", "aliyun_realtime")
+    config.set("llm.provider", "openai_compatible")
+    config.set("llm.base_url", "https://dashscope.aliyuncs.com")
+    config.save()
+
+    window = SettingsWindow(config, MemorySecrets())
+    qtbot.addWidget(window)
+    window.asr_key.setText("sk-typed-in-asr-tab")
+    window.llm_key.setText("")
+
+    observed: list[tuple[dict, str]] = []
+    window.test_llm_requested.connect(lambda cfg, key: observed.append((cfg, key)))
+    window.llm_test_button.click()
+    assert len(observed) == 1
+    assert observed[0][1] == "sk-typed-in-asr-tab"
+    assert observed[0][0]["max_reference_prompt_chars"] == 1000
+    window.restore_test_buttons()
+
+    # Malformed URL is rejected before disabling the test button
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "warning",
+        staticmethod(lambda _parent, _title, text: warnings.append(text)),
+    )
+    for path, widget, _getter in window.bindings:
+        if path == "llm.base_url":
+            widget.setText("http://[")
+    window.llm_test_button.click()
+    assert warnings and "Invalid LLM base URL" in warnings[0]
+    assert window.llm_test_button.isEnabled() is True
+
+
+def test_importing_legacy_settings_bundle_merges_missing_defaults(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    from voice_context.storage.profile import read_settings_bundle, write_settings_bundle
+
+    set_language("en")
+    monkeypatch.setattr(
+        "voice_context.ui.settings_window.HotkeyManager.availability",
+        staticmethod(lambda _text: (True, "")),
+    )
+    legacy_path = tmp_path / "legacy-settings.json"
+    legacy_settings = {"general": {"language": "en"}, "llm": {"enabled": True}}
+    write_settings_bundle(legacy_path, legacy_settings, {})
+
+    loaded_settings, _ = read_settings_bundle(legacy_path)
+    assert loaded_settings["llm"]["max_reference_prompt_chars"] == 1000
+
+    config = ConfigStore(tmp_path / "config.json")
+    window = SettingsWindow(config, MemorySecrets())
+    qtbot.addWidget(window)
+    monkeypatch.setattr(
+        "voice_context.ui.settings_window.QFileDialog.getOpenFileName",
+        staticmethod(lambda *_args, **_kwargs: (str(legacy_path), "JSON")),
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        staticmethod(lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes),
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        staticmethod(lambda *_args, **_kwargs: QMessageBox.StandardButton.Ok),
+    )
+    window._import_settings()
+    assert window._value("llm.max_reference_prompt_chars") == 1000

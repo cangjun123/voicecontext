@@ -7,6 +7,8 @@ if (-not (Test-Path -LiteralPath $Python)) {
 }
 
 & $Python (Join-Path $Root "tools\generate_assets.py")
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $Python -m PyInstaller --noconfirm --clean (Join-Path $Root "VoiceContext-onefile.spec")
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "One-file build complete: $Root\dist\VoiceContext.exe"

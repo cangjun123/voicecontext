@@ -674,3 +674,62 @@ def test_controller_can_regenerate_after_llm_error_and_hot_switches_language(
     assert attempts["count"] == 2
     assert "Recovered: auth.py" in controller._session.final_prompt
     controller.shutdown()
+
+
+def test_controller_reuses_aliyun_asr_key_only_for_aliyun_llm_urls(
+    qtbot, qapp, monkeypatch, tmp_path
+) -> None:
+    class DictSecrets:
+        def __init__(self) -> None:
+            self.values: dict[str, str] = {}
+
+        def get(self, name: str) -> str:
+            return self.values.get(name, "")
+
+        def set(self, name: str, value: str) -> None:
+            self.values[name] = value
+
+        @staticmethod
+        def key_for(section: str, provider: str) -> str:
+            return f"{section}:{provider}:api_key"
+
+    config = ConfigStore(tmp_path / "config.json")
+    config.set("advanced.start_minimized", False)
+    secrets = DictSecrets()
+    secrets.set(DictSecrets.key_for("asr", "aliyun_realtime"), "sk-shared-bailian")
+
+    monkeypatch.setattr(application, "ConfigStore", lambda: config)
+    monkeypatch.setattr(application, "SecretStore", lambda: secrets)
+    monkeypatch.setattr(application, "SessionStore", lambda: SessionStore(tmp_path / "history.sqlite3"))
+    monkeypatch.setattr(application, "set_startup", lambda enabled: None)
+    monkeypatch.setattr(application.HotkeyManager, "register", lambda self, hotkeys: [])
+
+    controller = application.VoiceContextController(qapp, FakeSingleInstance())
+    assert (
+        controller._resolve_llm_api_key(
+            {"provider": "openai_compatible", "base_url": "https://dashscope.aliyuncs.com"}
+        )
+        == "sk-shared-bailian"
+    )
+    assert (
+        controller._resolve_llm_api_key(
+            {"provider": "openai_compatible", "base_url": "http://dashscope.aliyuncs.com"}
+        )
+        == ""
+    )
+    assert (
+        controller._resolve_llm_api_key(
+            {"provider": "openai_compatible", "base_url": "https://api.openai.com/v1"}
+        )
+        == ""
+    )
+    # Explicitly cleared key during Settings connection test must not resurrect stored LLM secret
+    secrets.set(DictSecrets.key_for("llm", "openai_compatible"), "sk-previously-stored-llm")
+    assert (
+        controller._resolve_llm_api_key(
+            {"provider": "openai_compatible", "base_url": "http://localhost:11434/v1"},
+            explicit_key="",
+        )
+        == ""
+    )
+    controller.shutdown()

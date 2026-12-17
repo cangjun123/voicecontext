@@ -4,6 +4,7 @@ import copy
 import json
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -32,7 +33,13 @@ from PySide6.QtWidgets import (
 from voice_context.core.templates import validate_template
 from voice_context.input.audio_capture import AudioCapture
 from voice_context.input.hotkeys import HotkeyManager
-from voice_context.storage.config_store import ConfigStore, DEFAULT_CONFIG
+from voice_context.llm import is_aliyun_model_studio_url
+from voice_context.storage.config_store import (
+    DEFAULT_CONFIG,
+    ConfigStore,
+    deep_merge,
+    normalize_config,
+)
 from voice_context.storage.profile import PROFILE_KEYS, ProfileError, read_settings_bundle, write_settings_bundle
 from voice_context.storage.secrets import SecretStore
 from .hotkey_capture import HotkeyCaptureEdit
@@ -154,9 +161,19 @@ class SettingsWindow(QDialog):
 
     def _value(self, path: str) -> Any:
         current: Any = self.values
+        found = True
         for part in path.split("."):
-            current = current.get(part, {}) if isinstance(current, dict) else None
-        return current
+            if isinstance(current, dict) and part in current:
+                current = current[part]
+            else:
+                found = False
+                break
+        if found:
+            return current
+        fallback: Any = DEFAULT_CONFIG
+        for part in path.split("."):
+            fallback = fallback.get(part) if isinstance(fallback, dict) else None
+        return fallback
 
     def _bind(self, path: str, widget: QWidget, getter: Callable[[QWidget], Any]) -> QWidget:
         self.bindings.append((path, widget, getter))
@@ -290,7 +307,10 @@ class SettingsWindow(QDialog):
         self.asr_provider.setMaximumWidth(400)
         form.addRow("Provider", self.asr_provider)
         form.addRow("", self._note("Voice audio is sent only to the configured remote ASR provider."))
-        self.asr_model = self._line("asr.model")
+        self.asr_model = self._line(
+            "asr.model",
+            placeholder="fun-asr-realtime, paraformer-realtime-v2, or qwen3-asr-flash-realtime",
+        )
         self.asr_model.setMaximumWidth(400)
         form.addRow("Model name", self.asr_model)
         self.asr_base_url = self._line("asr.base_url")
@@ -316,10 +336,16 @@ class SettingsWindow(QDialog):
         form.addRow("Show streaming partials", self._check("asr.streaming_partial"))
         form.addRow("Partial interval", self._double("asr.partial_interval_s", 0.8, 15, 0.5, 1))
         form.addRow("Restore punctuation", self._check("asr.punctuation"))
-        hotwords_edit = self._line("asr.hotwords", placeholder="Comma-separated words")
+        hotwords_edit = self._line(
+            "asr.hotwords",
+            placeholder="Comma-separated words (used directly by qwen3-asr-flash-realtime)",
+        )
         hotwords_edit.setMaximumWidth(400)
         form.addRow("Hotwords", hotwords_edit)
-        phrase_edit = self._line("asr.phrase_id", placeholder="Optional vocabulary resource ID")
+        phrase_edit = self._line(
+            "asr.phrase_id",
+            placeholder="vocab-... (VocabularyService) or legacy v1 phrase ID",
+        )
         phrase_edit.setMaximumWidth(400)
         form.addRow("Aliyun vocabulary ID", phrase_edit)
         form.addRow("Semantic sentence detection", self._check("asr.semantic_punctuation"))
@@ -396,7 +422,7 @@ class SettingsWindow(QDialog):
             if not current_url or current_url == "https://api.openai.com/v1":
                 self.asr_base_url.setText("https://dashscope.aliyuncs.com/api/v1")
         elif provider == "openai_compatible":
-            if model in {"", "fun-asr-realtime"}:
+            if model in {"", "fun-asr-realtime", "paraformer-realtime-v2", "qwen3-asr-flash-realtime"}:
                 self.asr_model.setText("whisper-1")
             if not current_url or current_url == "https://dashscope.aliyuncs.com/api/v1":
                 self.asr_base_url.setText("https://api.openai.com/v1")
@@ -415,6 +441,12 @@ class SettingsWindow(QDialog):
             lambda: self._load_provider_secret("llm", self.llm_provider, self.llm_key)
         )
         form.addRow("API key", self.llm_key)
+        form.addRow(
+            "",
+            self._note(
+                "Aliyun Model Studio URLs auto-complete /compatible-mode/v1 and reuse the Aliyun ASR API key when left blank."
+            ),
+        )
         form.addRow("Model", self._line("llm.model"))
         form.addRow("Temperature", self._double("llm.temperature", 0, 2, 0.1, 2))
         form.addRow("Max tokens", self._spin("llm.max_tokens", 64, 32768))
@@ -426,6 +458,10 @@ class SettingsWindow(QDialog):
         form.addRow("Polish spoken language", self._check("llm.polish"))
         form.addRow("Preserve Chinese output", self._check("llm.preserve_chinese"))
         form.addRow("Skip LLM when no references captured", self._check("llm.skip_without_references"))
+        ref_limit_spin = self._spin("llm.max_reference_prompt_chars", 0, 200000, " chars")
+        ref_limit_spin.setSingleStep(200)
+        ref_limit_spin.setSpecialValueText(tr("Unlimited (send full reference)"))
+        form.addRow("Reference prompt limit", ref_limit_spin)
         self.llm_headers = QPlainTextEdit(json.dumps(self._value("llm.custom_headers"), indent=2))
         self.llm_headers.setMaximumHeight(90)
         self.llm_headers.textChanged.connect(lambda: self._validate_json_field(self.llm_headers))
@@ -534,6 +570,16 @@ class SettingsWindow(QDialog):
             self.values["llm"]["custom_headers"], dict
         ):
             return False, "Custom headers must be JSON objects."
+        for section_name, url_key in (("ASR", "base_url"), ("LLM", "base_url")):
+            raw_url = str(self.values.get(section_name.lower(), {}).get(url_key, "")).strip()
+            if raw_url:
+                candidate = raw_url if "://" in raw_url else f"https://{raw_url}"
+                try:
+                    parsed = urlsplit(candidate)
+                except ValueError as exc:
+                    return False, f"Invalid {section_name} base URL: {exc}"
+                if not parsed.hostname:
+                    return False, f"Invalid {section_name} base URL: missing host name."
         hotkeys = [HotkeyManager.normalize(value) for value in self.values["hotkeys"].values() if value]
         duplicates = HotkeyManager.duplicate_conflicts(self.values["hotkeys"])
         if duplicates:
@@ -629,7 +675,7 @@ class SettingsWindow(QDialog):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        self.values = copy.deepcopy(settings)
+        self.values = normalize_config(deep_merge(DEFAULT_CONFIG, copy.deepcopy(settings)))
         self._rebuild_pages()
         self._imported_secrets = secrets
         asr_key = secrets.get(SecretStore.key_for("asr", str(self.values["asr"]["provider"])), "")
@@ -708,9 +754,24 @@ class SettingsWindow(QDialog):
         if not valid:
             QMessageBox.warning(self, "Invalid settings", message)
             return
+        llm_key = self.llm_key.text().strip()
+        if (
+            not llm_key
+            and self.values["llm"].get("provider") == "openai_compatible"
+            and is_aliyun_model_studio_url(
+                str(self.values["llm"].get("base_url", "")),
+                require_https=True,
+            )
+        ):
+            if self.asr_provider.currentData() == "aliyun_realtime":
+                llm_key = self.asr_key.text().strip()
+            else:
+                llm_key = self.secrets.get(
+                    SecretStore.key_for("asr", "aliyun_realtime")
+                ).strip()
         self.llm_test_button.setEnabled(False)
         self.llm_test_button.setText(tr("Testing..."))
-        self.test_llm_requested.emit(copy.deepcopy(self.values["llm"]), self.llm_key.text().strip())
+        self.test_llm_requested.emit(copy.deepcopy(self.values["llm"]), llm_key)
 
     def restore_test_buttons(self) -> None:
         self.asr_record_test_button.setEnabled(True)
