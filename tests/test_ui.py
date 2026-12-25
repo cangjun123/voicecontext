@@ -695,3 +695,51 @@ def test_importing_legacy_settings_bundle_merges_missing_defaults(
     )
     window._import_settings()
     assert window._value("llm.max_reference_prompt_chars") == 1000
+
+
+def test_screenshot_reference_widget_thumbnail_and_settings_bindings(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    from PySide6.QtGui import QColor, QImage
+    from voice_context.core.events import ReferenceEvent
+    from voice_context.ui.reference_widget import ReferenceEditDialog, ReferenceWidget
+
+    set_language("en")
+    img_path = tmp_path / "snap.png"
+    img = QImage(320, 180, QImage.Format.Format_RGB32)
+    img.fill(QColor("#28a175"))
+    assert img.save(str(img_path), "PNG")
+
+    ref = ReferenceEvent(
+        "ref_1",
+        250,
+        str(img_path),
+        content_type="screenshot",
+        source_process="chrome.exe",
+        source_window="App UI",
+        image_path=str(img_path),
+        image_width=320,
+        image_height=180,
+    )
+    chip = ReferenceWidget(ref)
+    qtbot.addWidget(chip)
+    assert chip.thumbnail_label is not None
+    assert chip.thumbnail_label.pixmap() is not None
+    assert not chip.thumbnail_label.pixmap().isNull()
+
+    dlg = ReferenceEditDialog(ref)
+    qtbot.addWidget(dlg)
+    assert dlg.type_combo.currentData() == "screenshot"
+    assert dlg.findChild(type(chip.thumbnail_label), "referenceImagePreview") is not None
+
+    monkeypatch.setattr(
+        "voice_context.ui.settings_window.HotkeyManager.availability",
+        staticmethod(lambda _text: (True, "")),
+    )
+    settings = SettingsWindow(ConfigStore(tmp_path / "config.json"), MemorySecrets())
+    qtbot.addWidget(settings)
+    bound_paths = {path for path, _, _ in settings.bindings}
+    assert "hotkeys.capture_screen_region" in bound_paths
+    assert "clipboard.capture_images" in bound_paths
+    assert "llm.enable_vision" in bound_paths
+    assert "output.image_reference_format" in bound_paths

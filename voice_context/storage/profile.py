@@ -91,6 +91,11 @@ def export_profile(archive_path: Path) -> Path:
                 source.close()
             bundle.write(snapshot, "history.sqlite3")
             bundle.writestr("credentials.json", json.dumps(credentials, ensure_ascii=False, indent=2))
+            captures_dir = APP_DIR / "captures"
+            if captures_dir.is_dir():
+                for file_path in sorted(captures_dir.rglob("*")):
+                    if file_path.is_file():
+                        bundle.write(file_path, file_path.relative_to(APP_DIR).as_posix())
         temp.replace(archive_path)
     finally:
         temp.unlink(missing_ok=True)
@@ -110,7 +115,15 @@ def import_profile(source: Path) -> dict[str, int]:
             with zipfile.ZipFile(source) as bundle:
                 names = set(bundle.namelist())
                 members = {name: None for name in PROFILE_FILES if name in names}
-                bundle.extractall(root := source.with_suffix(".extracted"))
+                root = source.with_suffix(".extracted")
+                if root.exists():
+                    shutil.rmtree(root, ignore_errors=True)
+                resolved_root = root.resolve()
+                for entry_name in bundle.namelist():
+                    dest = (resolved_root / entry_name).resolve()
+                    if dest != resolved_root and resolved_root not in dest.parents:
+                        raise ProfileError(f"Unsafe path in profile archive: {entry_name}")
+                bundle.extractall(root)
                 members = {name: root / name for name in members}
                 credentials = _read_credentials_json(root / "credentials.json")
         except zipfile.BadZipFile as exc:
@@ -121,11 +134,18 @@ def import_profile(source: Path) -> dict[str, int]:
 
     missing = [name for name in PROFILE_FILES if name not in members]
     if missing:
+        if extracted is not None:
+            shutil.rmtree(extracted, ignore_errors=True)
         raise ProfileError(f"The profile is incomplete: missing {', '.join(missing)}")
 
     APP_DIR.mkdir(parents=True, exist_ok=True)
     restored = 0
-    backup_dir = APP_DIR / f"backup-{time.strftime('%Y%m%d-%H%M%S')}"
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    backup_dir = APP_DIR / f"backup-{stamp}"
+    suffix = 1
+    while backup_dir.exists():
+        backup_dir = APP_DIR / f"backup-{stamp}-{suffix}"
+        suffix += 1
     try:
         for name, member_path in members.items():
             target = APP_DIR / name
@@ -134,6 +154,14 @@ def import_profile(source: Path) -> dict[str, int]:
                 shutil.move(str(target), backup_dir / name)
             shutil.copy2(member_path, target)
             restored += 1
+        source_captures = root / "captures"
+        if source_captures.is_dir():
+            target_captures = APP_DIR / "captures"
+            if target_captures.exists():
+                backup_dir.mkdir(exist_ok=True)
+                shutil.move(str(target_captures), backup_dir / "captures")
+            shutil.copytree(source_captures, target_captures)
+            restored += sum(1 for item in target_captures.rglob("*") if item.is_file())
     finally:
         if extracted is not None:
             shutil.rmtree(extracted, ignore_errors=True)

@@ -8,7 +8,7 @@ import threading
 import time
 import traceback
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,8 +23,19 @@ from voice_context.core.session import SessionState, VoiceSession
 from voice_context.core.templates import DEFAULT_TEMPLATES, render_template
 from voice_context.input.audio_capture import AudioCapture
 from voice_context.input.clipboard_watcher import ClipboardWatcher
-from voice_context.input.foreground import ForegroundInfo, activate_window, get_foreground_info
+from voice_context.input.foreground import (
+    ForegroundInfo,
+    activate_window,
+    get_foreground_info,
+    get_window_info_at_point,
+)
 from voice_context.input.hotkeys import HotkeyManager
+from voice_context.input.screen_capture import (
+    RegionCaptureOverlay,
+    capture_live_desktop_snapshots,
+    save_png_capture,
+    save_qimage_capture,
+)
 from voice_context.llm import LLMComposerClient, LLMError, is_aliyun_model_studio_url
 from voice_context.output.dispatcher import ClipboardWriteResult, OutputDispatcher
 from voice_context.platform.startup import set_startup
@@ -54,6 +65,22 @@ class PromptComposeResult:
 class CaptureStartupResult:
     audio: AudioCapture
     realtime_engine: AliyunRealtimeASR | None = None
+
+
+@dataclass(slots=True)
+class ClipboardSnapshot:
+    has_text: bool = False
+    text: str = ""
+    has_html: bool = False
+    html: str = ""
+    has_urls: bool = False
+    urls: list[Any] = field(default_factory=list)
+    has_image: bool = False
+    image: Any = None
+
+    @property
+    def non_empty(self) -> bool:
+        return bool(self.has_text or self.has_html or self.has_urls or self.has_image)
 
 
 class TaskSignals(QObject):
@@ -138,7 +165,7 @@ class VoiceContextController(QObject):
         self._audio: AudioCapture | None = None
         self._session: VoiceSession | None = None
         self._target_window = ForegroundInfo()
-        self._original_clipboard: tuple[str, str] | None = None
+        self._original_clipboard: ClipboardSnapshot | None = None
         self._original_clipboard_session_id: str | None = None
         self._segment_start_ms = 0
         self._pending_segments = 0
@@ -154,6 +181,11 @@ class VoiceContextController(QObject):
         self._resume_inflight = False
         self._busy_notice_at = 0.0
         self._inline_return_hwnd = 0
+        self._region_return_hwnd = 0
+        self._region_was_overlay_visible = False
+        self._region_seq = 0
+        self._image_hashes_by_path: dict[str, str] = {}
+        self._ephemeral_capture_sessions: set[str] = set()
         self._settings_window: SettingsWindow | None = None
 
         apply_theme(app, str(self.config.get("general.theme", "system")))
@@ -161,6 +193,7 @@ class VoiceContextController(QObject):
         app.setQuitOnLastWindowClosed(False)
         self.main = MainWindow()
         self.overlay = OverlayWindow(self.config.section("general"))
+        self.region_overlay = RegionCaptureOverlay()
         self.tray = TrayIcon(self)
         self.hotkeys = HotkeyManager(window_handle=int(self.main.winId()))
         self.clipboard_watcher = ClipboardWatcher(app.clipboard(), self.config.section("clipboard"))
@@ -232,10 +265,14 @@ class VoiceContextController(QObject):
         self.hotkeys.ignore_reference_requested.connect(self.ignore_reference)
         self.hotkeys.overlay_requested.connect(self.toggle_overlay)
         self.hotkeys.recopy_requested.connect(self.recopy_last_prompt)
+        self.hotkeys.capture_region_requested.connect(self.start_region_capture)
         self.hotkeys.registration_error.connect(self._show_hotkey_error)
         self.hotkeys.registration_changed.connect(self._hotkey_registration_changed)
         self.hotkeys.action_triggered.connect(self._log_hotkey_action)
         self.clipboard_watcher.captured.connect(self._clipboard_captured)
+        self.clipboard_watcher.image_captured.connect(self._clipboard_image_captured)
+        self.region_overlay.region_selected.connect(self._on_region_captured)
+        self.region_overlay.cancelled.connect(self._on_region_capture_cancelled)
 
     def _apply_runtime_settings(self, initial: bool = False) -> None:
         set_language(str(self.config.get("general.language", "en")))
@@ -253,7 +290,13 @@ class VoiceContextController(QObject):
         except OSError as exc:
             LOG.warning("Could not update startup registration: %s", exc)
         if self.config.get("privacy.auto_cleanup", True):
-            self.history.cleanup(int(self.config.get("general.history_days", 30)))
+            protected_ids: set[str] = set(self._ephemeral_capture_sessions)
+            if self._session:
+                protected_ids.add(self._session.id)
+            self.history.cleanup(
+                int(self.config.get("general.history_days", 30)),
+                protected_ids=protected_ids or None,
+            )
 
     @property
     def active(self) -> bool:
@@ -282,14 +325,39 @@ class VoiceContextController(QObject):
         self._original_clipboard = None
         if self.config.get("clipboard.restore_original", False):
             try:
-                mime = self.app.clipboard().mimeData()
-                self._original_clipboard = (
-                    self.app.clipboard().text(),
-                    mime.html() if mime is not None and mime.hasHtml() else "",
-                )
+                clipboard = self.app.clipboard()
+                mime = clipboard.mimeData()
+                if mime is not None:
+                    has_urls = bool(mime.hasUrls())
+                    urls = list(mime.urls()) if has_urls else []
+                    has_html = bool(mime.hasHtml())
+                    html = mime.html() if has_html else ""
+                    has_text = bool(mime.hasText())
+                    text = clipboard.text() if has_text else ""
+                    has_image = False
+                    img: Any = None
+                    if mime.hasImage():
+                        candidate = clipboard.image()
+                        if not candidate.isNull():
+                            has_image = True
+                            img = candidate.copy() if hasattr(candidate, "copy") else candidate
+                    snap = ClipboardSnapshot(
+                        has_text=has_text,
+                        text=text,
+                        has_html=has_html,
+                        html=html,
+                        has_urls=has_urls,
+                        urls=urls,
+                        has_image=has_image,
+                        image=img,
+                    )
+                    if snap.non_empty:
+                        self._original_clipboard = snap
             except Exception as exc:
                 LOG.warning("Could not capture the original clipboard: %s", exc)
         self._session = VoiceSession(source_app=self._target_window.process)
+        self._region_seq = 0
+        self._image_hashes_by_path.clear()
         asr_config = self.config.section("asr")
         self._session.asr_metadata = {
             "status": "listening",
@@ -570,6 +638,7 @@ class VoiceContextController(QObject):
             return
         self._generation += 1
         self._resume_inflight = False
+        self._dismiss_region_overlay_if_active()
         self.partial_timer.stop()
         self.elapsed_timer.stop()
         self.clipboard_watcher.stop()
@@ -587,10 +656,19 @@ class VoiceContextController(QObject):
             self._begin_compose()
 
     def cancel_session(self) -> None:
+        if self.region_overlay.isVisible():
+            if hasattr(self.region_overlay, "cancel"):
+                self.region_overlay.cancel()
+            else:
+                self.region_overlay.hide()
+                self._restore_after_region_overlay()
+            return
         if not self._session or not self.active:
             return
+        cancelled_session_id = self._session.id
         self._generation += 1
         self._resume_inflight = False
+        self._dismiss_region_overlay_if_active()
         self.partial_timer.stop()
         self.elapsed_timer.stop()
         self.clipboard_watcher.stop()
@@ -605,6 +683,9 @@ class VoiceContextController(QObject):
 
             self.executor.submit(cleanup_cancelled_capture)
         self._realtime_closing = False
+        self._ephemeral_capture_sessions.discard(cancelled_session_id)
+        self.history.delete_session_captures(cancelled_session_id)
+        self._image_hashes_by_path.clear()
         self._session = VoiceSession()
         self.main.set_session(self._session)
         self._update_state_ui()
@@ -974,12 +1055,14 @@ class VoiceContextController(QObject):
             QTimer.singleShot(0, lambda: self._compose_done(result))
             return
         use_llm = llm_configured and not direct_transcript
+        image_format = str(self.config.get("output.image_reference_format", "path"))
         options = ComposeOptions(
             target=target,
             custom_template=template,
             use_llm=use_llm,
             preserve_chinese=bool(llm_config.get("preserve_chinese", True)),
             source_app=session.source_app,
+            image_reference_format=image_format,
         )
 
         def compose() -> PromptComposeResult:
@@ -1012,13 +1095,17 @@ class VoiceContextController(QObject):
                     target, DEFAULT_TEMPLATES["generic_markdown"]
                 )
                 references_snapshot = list(session.references)
-                references_md = self.composer.references_markdown(references_snapshot)
+                references_md = self.composer.references_markdown(
+                    references_snapshot, image_format=image_format
+                )
                 transcript_snapshot = session.transcript
                 source_app_snapshot = session.source_app
 
                 def emit_stream_preview(partial_task: str) -> None:
                     materialized = self.composer.materialize_references(
-                        partial_task, references_snapshot
+                        partial_task,
+                        references_snapshot,
+                        image_format=image_format,
                     )
                     preview = render_template(
                         preview_template,
@@ -1040,6 +1127,11 @@ class VoiceContextController(QObject):
                 if use_llm and client is not None:
                     metadata["used"] = bool(client.last_response_text)
                     metadata.update(client.last_metadata)
+                    if client.last_metadata.get("vision_fallback"):
+                        fallback_note = tr(
+                            "Vision input was rejected by the configured LLM; fell back to text-only disambiguation."
+                        )
+                        warning = f"{warning}\n{fallback_note}".strip() if warning else fallback_note
                     if not client.last_response_text:
                         raise LLMError("LLM returned an empty task.")
             except LLMError as exc:
@@ -1164,7 +1256,8 @@ class VoiceContextController(QObject):
         restore_original = bool(
             result.success
             and self.config.get("clipboard.restore_original", False)
-            and self._original_clipboard
+            and self._original_clipboard is not None
+            and self._original_clipboard.non_empty
         )
         self._session.output_metadata = {
             "clipboard_requested": copy_requested,
@@ -1209,10 +1302,16 @@ class VoiceContextController(QObject):
     def _save_session(self) -> None:
         if not self._session:
             return
-        if self.config.get("output.save_history", True) and self.config.get(
-            "privacy.local_logs", True
-        ):
-            include_refs = bool(self.config.get("privacy.save_reference_content", True))
+        save_history = bool(
+            self.config.get("output.save_history", True)
+            and self.config.get("privacy.local_logs", True)
+        )
+        include_refs = bool(self.config.get("privacy.save_reference_content", True))
+        if not save_history or not include_refs:
+            self._ephemeral_capture_sessions.add(self._session.id)
+        else:
+            self._ephemeral_capture_sessions.discard(self._session.id)
+        if save_history:
             self.history.save(self._session.to_dict(include_reference_content=include_refs))
             self._refresh_history()
 
@@ -1255,10 +1354,167 @@ class VoiceContextController(QObject):
                 4000,
             )
 
+    def _clipboard_image_captured(
+        self,
+        png_bytes: bytes,
+        sha256_hex: str,
+        width: int,
+        height: int,
+        source_process: str,
+        source_window: str,
+    ) -> None:
+        if not self._session or self._session.state not in {
+            SessionState.LISTENING,
+            SessionState.PAUSED,
+        }:
+            return
+        try:
+            captured = save_png_capture(
+                png_bytes,
+                sha256_hex,
+                width,
+                height,
+                self.history.session_captures_dir(self._session.id),
+                prefix="clip",
+                source_process=source_process,
+                source_window=source_window,
+            )
+        except Exception as exc:
+            LOG.warning("Could not save clipboard image reference: %s", exc)
+            return
+        path_str = str(captured.path)
+        reference = self._session.add_reference(
+            path_str,
+            source_process=source_process,
+            source_window=source_window,
+            content_type="screenshot",
+            dedupe=bool(self.config.get("clipboard.dedupe", True)),
+            image_path=path_str,
+            image_width=width,
+            image_height=height,
+        )
+        if not reference:
+            if not any(ref.image_path == path_str for ref in self._session.references):
+                captured.path.unlink(missing_ok=True)
+            return
+        self._image_hashes_by_path[path_str] = sha256_hex
+        self.main.update_references(self._session)
+        self.overlay.set_session_timeline(self._session, highlighted_id=reference.id)
+        if self.config.get("clipboard.show_toast", True):
+            self.overlay.show_capture(reference, False)
+
+    def start_region_capture(self) -> None:
+        if (
+            not self._session
+            or self._session.state not in {SessionState.LISTENING, SessionState.PAUSED}
+            or self.region_overlay.isVisible()
+        ):
+            return
+        fg = get_foreground_info()
+        self._region_return_hwnd = (
+            fg.hwnd if fg.hwnd and fg.pid != os.getpid() else self._target_window.hwnd
+        )
+        self._region_was_overlay_visible = self.overlay.isVisible()
+        if self._region_was_overlay_visible:
+            self.overlay.hide()
+        snapshots = capture_live_desktop_snapshots()
+        if not self.region_overlay.begin_capture(snapshots):
+            self._restore_after_region_overlay()
+
+    def _restore_after_region_overlay(self) -> None:
+        was_overlay = self._region_was_overlay_visible
+        hwnd = self._region_return_hwnd
+        self._region_was_overlay_visible = False
+        self._region_return_hwnd = 0
+        if was_overlay and self.active:
+            self.overlay.show_without_focus()
+        if hwnd:
+            activate_window(hwnd)
+
+    def _dismiss_region_overlay_if_active(self) -> None:
+        was_visible = self.region_overlay.isVisible()
+        hwnd = self._region_return_hwnd
+        self._region_was_overlay_visible = False
+        self._region_return_hwnd = 0
+        if hasattr(self.region_overlay, "abort"):
+            self.region_overlay.abort()
+        elif was_visible:
+            self.region_overlay.hide()
+        if hwnd:
+            activate_window(hwnd)
+
+    def _on_region_captured(self, image: Any, center_x: int, center_y: int) -> None:
+        win_info = get_window_info_at_point(center_x, center_y, ignore_pid=os.getpid())
+        self._restore_after_region_overlay()
+        if not self._session or self._session.state not in {
+            SessionState.LISTENING,
+            SessionState.PAUSED,
+        }:
+            return
+        src_proc = win_info.process or self._target_window.process
+        src_win = win_info.title or self._target_window.title
+        self._region_seq += 1
+        try:
+            captured = save_qimage_capture(
+                image,
+                self.history.session_captures_dir(self._session.id),
+                prefix=f"region_{self._region_seq}",
+                source_process=src_proc,
+                source_window=src_win,
+            )
+        except Exception as exc:
+            LOG.warning("Could not save region screenshot reference: %s", exc)
+            return
+        path_str = str(captured.path)
+        reference = self._session.add_reference(
+            path_str,
+            source_process=src_proc,
+            source_window=src_win,
+            content_type="screenshot",
+            dedupe=False,
+            image_path=path_str,
+            image_width=captured.width,
+            image_height=captured.height,
+        )
+        if not reference:
+            return
+        self._image_hashes_by_path[path_str] = captured.sha256
+        self.main.update_references(self._session)
+        self.overlay.set_session_timeline(self._session, highlighted_id=reference.id)
+        if self.config.get("clipboard.show_toast", True):
+            self.overlay.show_capture(reference, False)
+
+    def _on_region_capture_cancelled(self) -> None:
+        self._restore_after_region_overlay()
+
+    def _cleanup_removed_reference_image(self, removed: ReferenceEvent | None) -> None:
+        if not removed or not removed.image_path or not self._session:
+            return
+        if any(ref.image_path == removed.image_path for ref in self._session.references):
+            return
+        self._image_hashes_by_path.pop(removed.image_path, None)
+        try:
+            resolved_target = Path(removed.image_path).resolve()
+            resolved_captures = self.history.captures_dir.resolve()
+            if resolved_captures in resolved_target.parents:
+                resolved_target.unlink(missing_ok=True)
+        except OSError as exc:
+            LOG.warning("Could not remove capture image %s: %s", removed.image_path, exc)
+
     def delete_reference(self, reference_id: str) -> None:
-        if self._session and self._session.remove_reference(reference_id):
-            self.main.update_references(self._session)
-            self.overlay.set_session_timeline(self._session)
+        if self._session:
+            removed = self._session.remove_reference(reference_id)
+            if removed:
+                if removed.image_path and removed.image_path in self._image_hashes_by_path:
+                    if hasattr(self.clipboard_watcher, "forget_image_hash"):
+                        self.clipboard_watcher.forget_image_hash(
+                            self._image_hashes_by_path[removed.image_path]
+                        )
+                elif hasattr(self.clipboard_watcher, "forget_text"):
+                    self.clipboard_watcher.forget_text(removed.content)
+                self._cleanup_removed_reference_image(removed)
+                self.main.update_references(self._session)
+                self.overlay.set_session_timeline(self._session)
 
     def update_reference(self, reference_id: str, name: str, content_type: str) -> None:
         if self._session and self._session.update_reference(reference_id, name, content_type):
@@ -1269,6 +1525,14 @@ class VoiceContextController(QObject):
         if self._session and self._session.state in {SessionState.LISTENING, SessionState.PAUSED}:
             removed = self._session.undo_reference()
             if removed:
+                if removed.image_path and removed.image_path in self._image_hashes_by_path:
+                    if hasattr(self.clipboard_watcher, "forget_image_hash"):
+                        self.clipboard_watcher.forget_image_hash(
+                            self._image_hashes_by_path[removed.image_path]
+                        )
+                elif hasattr(self.clipboard_watcher, "forget_text"):
+                    self.clipboard_watcher.forget_text(removed.content)
+                self._cleanup_removed_reference_image(removed)
                 self.main.update_references(self._session)
                 self.overlay.set_session_timeline(self._session)
                 self.overlay.show_capture(removed)
@@ -1278,6 +1542,12 @@ class VoiceContextController(QObject):
         if self._session and self._session.state in {SessionState.LISTENING, SessionState.PAUSED}:
             removed = self._session.ignore_last_capture()
             if removed:
+                if removed.image_path and removed.image_path in self._image_hashes_by_path:
+                    self.clipboard_watcher.ignore_image_hash(
+                        self._image_hashes_by_path[removed.image_path]
+                    )
+                    self._session._ignored_content = ""
+                self._cleanup_removed_reference_image(removed)
                 self.main.update_references(self._session)
                 self.overlay.set_session_timeline(self._session)
                 self.overlay.show_capture(removed)
@@ -1342,13 +1612,18 @@ class VoiceContextController(QObject):
     def _restore_clipboard(self, session_id: str | None = None) -> None:
         if session_id and session_id != self._original_clipboard_session_id:
             return
-        if not self._original_clipboard:
+        snap = self._original_clipboard
+        if snap is None or not snap.non_empty:
             return
-        text, html = self._original_clipboard
         data = QMimeData()
-        data.setText(text)
-        if html:
-            data.setHtml(html)
+        if snap.has_urls:
+            data.setUrls(snap.urls)
+        if snap.has_html:
+            data.setHtml(snap.html)
+        if snap.has_text:
+            data.setText(snap.text)
+        if snap.has_image and snap.image is not None:
+            data.setImageData(snap.image)
         self.clipboard_watcher.suppress_next_change()
         self.app.clipboard().setMimeData(data)
         if self._session and (not session_id or self._session.id == session_id):
@@ -1693,6 +1968,7 @@ class VoiceContextController(QObject):
 
     def _fail_session(self, message: str) -> None:
         LOG.error("Session failed: %s", message)
+        self._dismiss_region_overlay_if_active()
         self.partial_timer.stop()
         self.elapsed_timer.stop()
         self.clipboard_watcher.stop()
@@ -1776,6 +2052,7 @@ class VoiceContextController(QObject):
             pass
 
     def shutdown(self) -> None:
+        self._dismiss_region_overlay_if_active()
         self.hotkeys.close()
         self.partial_timer.stop()
         self.elapsed_timer.stop()
@@ -1785,6 +2062,9 @@ class VoiceContextController(QObject):
         if self._realtime_engine:
             self._quiet_stop_realtime(self._realtime_engine)
             self._realtime_engine = None
+        for sid in list(self._ephemeral_capture_sessions):
+            self.history.delete_session_captures(sid)
+        self._ephemeral_capture_sessions.clear()
         self.tray.hide()
         self.overlay.close()
         self.main.shutdown()

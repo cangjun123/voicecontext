@@ -210,7 +210,7 @@ class MainWindow(QMainWindow):
         self.ref_layout = QVBoxLayout(self.ref_container)
         self.ref_layout.setContentsMargins(0, 0, 4, 0)
         self.ref_layout.setSpacing(6)
-        self.ref_empty = QLabel("Copy code, errors, paths, or URLs during a session.")
+        self.ref_empty = QLabel("Copy code, errors, paths, URLs, or screenshots during a session.")
         self.ref_empty.setObjectName("muted")
         self.ref_empty.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.ref_layout.addWidget(self.ref_empty)
@@ -437,7 +437,9 @@ class MainWindow(QMainWindow):
         refs = session.references
         self.ref_count.setText(f"{len(refs)} {tr('captured')}")
         if not refs:
-            self.ref_empty = QLabel(tr("Copy code, errors, paths, or URLs during a session."))
+            self.ref_empty = QLabel(
+                tr("Copy code, errors, paths, URLs, or screenshots during a session.")
+            )
             self.ref_empty.setObjectName("muted")
             self.ref_layout.addWidget(self.ref_empty)
         for ref in refs:

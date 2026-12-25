@@ -114,3 +114,42 @@ def test_session_store_search_matches_transcript_prompt_and_source_app(tmp_path)
     assert [row["id"] for row in store.search("WindowsTerminal")] == ["s2"]
     assert [row["id"] for row in store.search("100%")] == ["s2"]
     assert [row["id"] for row in store.search("")] == ["s2", "s1"]
+
+
+def test_session_store_cleans_up_capture_directories_and_rejects_traversal(tmp_path) -> None:
+    import os
+    import time
+    import pytest
+
+    store = SessionStore(tmp_path / "sessions.sqlite3")
+    with pytest.raises(ValueError):
+        store.session_captures_dir("../outside")
+
+    now = int(time.time() * 1000)
+    old_ms = now - 10 * 86400 * 1000
+    store.save({"id": "expired_sess", "createdAtMs": old_ms, "events": []})
+    store.save({"id": "active_sess", "createdAtMs": now, "events": []})
+    store.save({"id": "deleted_sess", "createdAtMs": now, "events": []})
+
+    expired_file = store.session_captures_dir("expired_sess") / "a.png"
+    active_file = store.session_captures_dir("active_sess") / "b.png"
+    deleted_file = store.session_captures_dir("deleted_sess") / "c.png"
+    orphan_dir = store.captures_dir / "orphan_cancelled"
+    orphan_file = orphan_dir / "d.png"
+    for f in (expired_file, active_file, deleted_file, orphan_file):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"png")
+    old_sec = old_ms / 1000.0
+    os.utime(orphan_dir, (old_sec, old_sec))
+
+    store.delete("deleted_sess")
+    assert not deleted_file.parent.exists()
+
+    removed = store.cleanup(retention_days=3)
+    assert removed == 1
+    assert not expired_file.parent.exists()
+    assert not orphan_dir.exists()
+    assert active_file.exists()
+
+    store.clear()
+    assert not store.captures_dir.exists()

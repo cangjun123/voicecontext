@@ -53,6 +53,7 @@ class HotkeyManager(QObject):
     ignore_reference_requested = Signal()
     overlay_requested = Signal()
     recopy_requested = Signal()
+    capture_region_requested = Signal()
     action_triggered = Signal(str)
     registration_error = Signal(str)
     registration_changed = Signal(object)
@@ -66,6 +67,7 @@ class HotkeyManager(QObject):
         "ignore_reference": "ignore_reference_requested",
         "toggle_overlay": "overlay_requested",
         "recopy_prompt": "recopy_requested",
+        "capture_screen_region": "capture_region_requested",
     }
     SHAREABLE_ACTIONS = frozenset({"toggle_listening", "finish"})
     _owned_native_combinations: set[str] = set()

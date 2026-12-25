@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from voice_context.core.events import SessionEvent
+from voice_context.core.events import SessionEvent, event_from_dict
 from voice_context.core.session import SessionState, VoiceSession, classify_content
 
 
@@ -92,3 +92,38 @@ def test_cjk_transcript_joins_without_ascii_spaces_and_error_can_regenerate() ->
     session.transition(SessionState.COMPOSING)
     assert session.error == ""
     assert session.ended_at_ms is None
+
+
+def test_screenshot_reference_round_trip_and_privacy_redaction() -> None:
+    raw_path = r"C:\Users\dell\AppData\Roaming\VoiceContext\captures\s1\clip_123456.png"
+    session = VoiceSession()
+    ref = session.add_reference(
+        raw_path,
+        source_process="chrome.exe",
+        source_window="UI Bug",
+        content_type="screenshot",
+        image_path=raw_path,
+        image_width=1280,
+        image_height=720,
+    )
+    assert ref is not None
+    assert ref.content_type == "screenshot"
+    assert ref.name == "screenshot 1280×720"
+    assert "1280×720" in ref.preview
+    assert "clip_123456.png" in ref.preview
+
+    full_dict = ref.to_dict(include_content=True)
+    restored = event_from_dict(full_dict)
+    assert restored.image_path == raw_path
+    assert restored.image_width == 1280
+    assert restored.image_height == 720
+
+    session.final_prompt = (
+        f"Check @{raw_path} and ![img](C:/Users/dell/AppData/Roaming/VoiceContext/captures/s1/clip_123456.png)"
+    )
+    redacted = session.to_dict(include_reference_content=False)
+    assert raw_path not in redacted["finalPrompt"]
+    assert "clip_123456.png" not in redacted["finalPrompt"]
+    redacted_ref = next(item for item in redacted["events"] if item["type"] == "reference")
+    assert "imagePath" not in redacted_ref
+    assert "content" not in redacted_ref

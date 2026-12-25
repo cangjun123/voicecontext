@@ -296,6 +296,16 @@ ZH_CN = {
     "Reference prompt limit": "单条引用发送上限",
     "Unlimited (send full reference)": "不限制（发送完整引用）",
     "Aliyun Model Studio URLs auto-complete /compatible-mode/v1 and reuse the Aliyun ASR API key when left blank.": "阿里云百炼域名会自动补全 /compatible-mode/v1，API 密钥留空时自动复用百炼 ASR 密钥。",
+    "Screenshot": "截图",
+    "Copy code, errors, paths, URLs, or screenshots during a session.": "在会话中复制代码、错误、路径、网址或截图即可捕获。",
+    "Capture screen region": "框选区域截图",
+    "Capture clipboard images (screenshots)": "捕获剪贴板图片（截图）",
+    "Use vision model for 2+ screenshots": "多张截图时启用视觉模型区分指代",
+    "Image reference format": "图片引用展开格式",
+    "Plain file path (Codex CLI / Claude Code)": "纯文件路径（Codex CLI / Claude Code）",
+    "@file path (Cursor)": "@文件路径（Cursor）",
+    "Markdown image link": "Markdown 图片语法",
+    "Vision input was rejected by the configured LLM; fell back to text-only disambiguation.": "当前 LLM 不支持视觉输入，已自动降级为纯文本指代消解。",
 }
 
 

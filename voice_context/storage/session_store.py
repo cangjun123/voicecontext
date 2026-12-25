@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 import threading
 import time
@@ -16,6 +17,23 @@ class SessionStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._initialize()
+
+    @property
+    def captures_dir(self) -> Path:
+        return self.path.parent / "captures"
+
+    def session_captures_dir(self, session_id: str) -> Path:
+        safe_id = Path(session_id).name
+        if not safe_id or safe_id in {".", ".."} or safe_id != session_id:
+            raise ValueError(f"Invalid session_id: {session_id!r}")
+        return self.captures_dir / safe_id
+
+    def delete_session_captures(self, session_id: str) -> None:
+        try:
+            target = self.session_captures_dir(session_id)
+        except ValueError:
+            return
+        shutil.rmtree(target, ignore_errors=True)
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=10)
@@ -110,13 +128,91 @@ class SessionStore:
     def delete(self, session_id: str) -> None:
         with self._lock, self._connect() as connection:
             connection.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        self.delete_session_captures(session_id)
 
-    def cleanup(self, retention_days: int) -> int:
+    @staticmethod
+    def _has_unpersisted_screenshot_refs(data_json: str) -> bool:
+        try:
+            payload = json.loads(data_json)
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        events = payload.get("events")
+        if not isinstance(events, list):
+            return False
+        refs = [
+            item
+            for item in events
+            if isinstance(item, dict) and item.get("type") == "reference"
+        ]
+        if not refs:
+            return False
+        if any("content" not in item for item in refs):
+            return True
+        screenshot_refs = [item for item in refs if item.get("contentType") == "screenshot"]
+        return bool(screenshot_refs) and any(not item.get("imagePath") for item in screenshot_refs)
+
+    def cleanup(
+        self,
+        retention_days: int,
+        protected_ids: set[str] | None = None,
+    ) -> int:
+        protected = set(protected_ids or ())
         cutoff = int((time.time() - max(0, retention_days) * 86400) * 1000)
         with self._lock, self._connect() as connection:
-            cursor = connection.execute("DELETE FROM sessions WHERE created_at_ms < ?", (cutoff,))
-            return cursor.rowcount
+            expired_rows = connection.execute(
+                "SELECT id FROM sessions WHERE created_at_ms < ?",
+                (cutoff,),
+            ).fetchall()
+            expired_ids = [str(row["id"]) for row in expired_rows]
+            cursor = connection.execute(
+                "DELETE FROM sessions WHERE created_at_ms < ?",
+                (cutoff,),
+            )
+            deleted_count = cursor.rowcount
+            active_rows = connection.execute(
+                "SELECT id, data_json FROM sessions"
+            ).fetchall()
+
+        keep_capture_ids: set[str] = set()
+        unpersisted_capture_ids: set[str] = set()
+        for row in active_rows:
+            row_id = str(row["id"])
+            if self._has_unpersisted_screenshot_refs(row["data_json"]):
+                unpersisted_capture_ids.add(row_id)
+            else:
+                keep_capture_ids.add(row_id)
+
+        for session_id in expired_ids:
+            if session_id not in protected:
+                self.delete_session_captures(session_id)
+
+        captures_root = self.captures_dir
+        if captures_root.exists():
+            try:
+                children = list(captures_root.iterdir())
+            except OSError:
+                children = []
+            for child in children:
+                try:
+                    if (
+                        not child.is_dir()
+                        or child.name in protected
+                        or child.name in keep_capture_ids
+                    ):
+                        continue
+                    if (
+                        child.name in unpersisted_capture_ids
+                        or child.stat().st_mtime * 1000 < cutoff
+                    ):
+                        shutil.rmtree(child, ignore_errors=True)
+                except OSError:
+                    continue
+
+        return deleted_count
 
     def clear(self) -> None:
         with self._lock, self._connect() as connection:
             connection.execute("DELETE FROM sessions")
+        shutil.rmtree(self.captures_dir, ignore_errors=True)

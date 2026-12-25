@@ -4,9 +4,10 @@ import re
 import threading
 import time
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Iterable
+from pathlib import Path
 
 from .events import (
     ContentType,
@@ -54,7 +55,7 @@ def now_ms() -> int:
 
 
 def classify_content(content: str, hinted_type: str | None = None) -> ContentType:
-    if hinted_type in {"file", "code", "error", "log", "url", "text"}:
+    if hinted_type in {"file", "code", "error", "log", "url", "text", "screenshot"}:
         return hinted_type  # type: ignore[return-value]
     value = content.strip()
     if re.fullmatch(r"https?://\S+", value, re.IGNORECASE):
@@ -162,10 +163,20 @@ class VoiceSession:
         captured_at_ms: int | None = None,
         dedupe: bool = True,
         transcript_at_capture: str | None = None,
+        image_path: str | None = None,
+        image_width: int = 0,
+        image_height: int = 0,
+        name: str = "",
+        preview: str = "",
     ) -> ReferenceEvent | None:
-        value = content.replace("\x00", "").strip()
+        raw_content = content or (image_path or "")
+        value = raw_content.replace("\x00", "").strip()
         if not value:
             return None
+        clean_image_path = (
+            image_path.replace("\x00", "").strip() or None if image_path is not None else None
+        )
+        effective_type_hint = content_type or ("screenshot" if clean_image_path else None)
         with self._lock:
             if value == self._ignored_content:
                 self._ignored_content = ""
@@ -176,12 +187,17 @@ class VoiceSession:
                 id=f"ref_{len(self.references) + 1}",
                 captured_at_ms=captured_at_ms if captured_at_ms is not None else self.elapsed_ms(),
                 content=value,
-                content_type=classify_content(value, content_type),
+                content_type=classify_content(value, effective_type_hint),
+                preview=preview.strip(),
+                name=name.strip(),
                 source_process=source_process,
                 source_window=source_window,
                 transcript_at_capture=(
                     self.transcript if transcript_at_capture is None else transcript_at_capture.strip()
                 ),
+                image_path=clean_image_path,
+                image_width=max(0, int(image_width or 0)),
+                image_height=max(0, int(image_height or 0)),
             )
             self.events.append(event)
             return event
@@ -234,8 +250,29 @@ class VoiceSession:
 
         stored_prompt = self.final_prompt
         if not include_reference_content:
+            redaction = "[reference content not saved]"
             for reference in self.references:
-                stored_prompt = stored_prompt.replace(reference.content, "[reference content not saved]")
+                candidates: set[str] = set()
+                if reference.content:
+                    candidates.add(reference.content)
+                    candidates.add(f"@{reference.content}")
+                    candidates.add(f'@"{reference.content}"')
+                    if "\\" in reference.content:
+                        posix_content = Path(reference.content).as_posix()
+                        if posix_content:
+                            candidates.add(posix_content)
+                            candidates.add(f"@{posix_content}")
+                            candidates.add(f'@"{posix_content}"')
+                if reference.image_path:
+                    posix_path = Path(reference.image_path).as_posix()
+                    for variant in (reference.image_path, posix_path):
+                        if variant:
+                            candidates.add(variant)
+                            candidates.add(f"@{variant}")
+                            candidates.add(f'@"{variant}"')
+                for secret in sorted(candidates, key=len, reverse=True):
+                    if secret:
+                        stored_prompt = stored_prompt.replace(secret, redaction)
         return {
             "id": self.id,
             "state": self.state.value,

@@ -10,6 +10,9 @@ import httpx
 
 from voice_context.core.events import ReferenceEvent
 from voice_context.core.tls import SSL_CONTEXT
+from voice_context.input.screen_capture import (
+    image_file_to_scaled_data_url as encode_image_for_vision,
+)
 
 
 class LLMError(RuntimeError):
@@ -51,6 +54,41 @@ def format_reference_for_prompt(content: str, max_chars: int) -> str:
         return content
     omitted = len(content) - head_len - tail_len
     return f"{content[:head_len]}\n... [truncated {omitted} chars] ...\n{content[-tail_len:]}"
+
+
+def _describe_reference_for_prompt(ref: ReferenceEvent, max_chars: int) -> str:
+    if ref.content_type == "screenshot":
+        dims = (
+            f"{ref.image_width}x{ref.image_height}"
+            if ref.image_width > 0 and ref.image_height > 0
+            else "image"
+        )
+        src = " · ".join(filter(None, (ref.source_process, ref.source_window))) or "screen"
+        return f"[local screenshot ({dims}) from {src}; refer to this image strictly via [{ref.id}]]"
+    return format_reference_for_prompt(ref.content, max_chars)
+
+
+_HTTP_STATUS_RE = re.compile(r"\bHTTP (\d{3})\b")
+_NON_FALLBACK_STATUS_RE = re.compile(r"\b(?:401|403|429|500|502|503)\b")
+_VISION_FALLBACK_STATUS_CODES = frozenset({400, 404, 413, 415, 422, 501})
+_NON_FALLBACK_ERROR_TOKENS = (
+    "rate_limit",
+    "quota",
+    "unauthorized",
+    "authentication",
+    "permission",
+    "overloaded",
+    "server_error",
+)
+_VISION_FALLBACK_ERROR_TOKENS = (
+    "image",
+    "vision",
+    "multimodal",
+    "modality",
+    "content",
+    "invalid_argument",
+    "unsupported",
+)
 
 
 class LLMComposerClient:
@@ -138,7 +176,7 @@ class LLMComposerClient:
         reference_context = "\n\n".join(
             f"[{ref.id}] copied_at={ref.captured_at_ms}ms; type={ref.content_type}; label={ref.name}; "
             f"live_transcript_at_copy={ref.transcript_at_capture or '(none)'}\n"
-            f"<reference>\n{format_reference_for_prompt(ref.content, max_ref_chars)}\n</reference>"
+            f"<reference>\n{_describe_reference_for_prompt(ref, max_ref_chars)}\n</reference>"
             for ref in references
         )
         if self.config.get("resolve_references", True):
@@ -173,17 +211,120 @@ class LLMComposerClient:
         if not url.endswith("/chat/completions"):
             url += "/chat/completions"
         stream_callback = on_stream or self.on_stream
-        body = {
-            "model": self.config.get("model", ""),
-            "temperature": float(self.config.get("temperature", 0.2)),
-            "max_tokens": int(self.config.get("max_tokens", 2048)),
-            "messages": [
-                {"role": "system", "content": self.config.get("system_prompt", "")},
-                {"role": "user", "content": self._user_prompt(transcript, timeline, references)},
-            ],
-            "stream": True,
-            "stream_options": {"include_usage": True},
-        }
+        user_prompt = self._user_prompt(transcript, timeline, references)
+        system_prompt = self.config.get("system_prompt", "")
+
+        vision_items: list[tuple[ReferenceEvent, str]] = []
+        if bool(self.config.get("enable_vision", False)):
+            image_refs = [
+                ref
+                for ref in references
+                if ref.content_type == "screenshot" and ref.image_path
+            ]
+            if len(image_refs) >= 2:
+                vision_items = [
+                    (ref, data_url)
+                    for ref in image_refs
+                    if ref.image_path and (data_url := encode_image_for_vision(ref.image_path))
+                ]
+        use_vision = len(vision_items) >= 2
+
+        def build_body(content: str | list[dict[str, Any]]) -> dict[str, Any]:
+            return {
+                "model": self.config.get("model", ""),
+                "temperature": float(self.config.get("temperature", 0.2)),
+                "max_tokens": int(self.config.get("max_tokens", 2048)),
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": content},
+                ],
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            }
+
+        if not use_vision:
+            response_text, metadata = self._execute_chat_stream(
+                url,
+                build_body(user_prompt),
+                stream_callback,
+            )
+            self.last_response_text = response_text
+            self.last_metadata = metadata
+            return self.last_response_text
+
+        content_parts: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
+        for ref, data_url in vision_items:
+            content_parts.append(
+                {
+                    "type": "text",
+                    "text": (
+                        f"Attached image for [{ref.id}] "
+                        f"(copied_at={ref.captured_at_ms}ms, label={ref.name}):"
+                    ),
+                }
+            )
+            content_parts.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": data_url},
+                }
+            )
+
+        emitted_chunks = False
+
+        def tracked_stream_callback(partial_text: str) -> None:
+            nonlocal emitted_chunks
+            emitted_chunks = True
+            if stream_callback is not None:
+                stream_callback(partial_text)
+
+        try:
+            response_text, metadata = self._execute_chat_stream(
+                url,
+                build_body(content_parts),
+                tracked_stream_callback,
+            )
+            metadata["vision_used"] = True
+            metadata["vision_image_count"] = len(vision_items)
+            self.last_response_text = response_text
+            self.last_metadata = metadata
+            return self.last_response_text
+        except LLMError as exc:
+            if not self._should_fallback_from_vision(exc, emitted_chunks):
+                raise
+            response_text, metadata = self._execute_chat_stream(
+                url,
+                build_body(user_prompt),
+                stream_callback,
+            )
+            metadata["vision_used"] = False
+            metadata["vision_fallback"] = True
+            metadata["vision_fallback_reason"] = str(exc)
+            self.last_response_text = response_text
+            self.last_metadata = metadata
+            return self.last_response_text
+
+    @staticmethod
+    def _should_fallback_from_vision(exc: LLMError, emitted_chunks: bool) -> bool:
+        if emitted_chunks or isinstance(exc.__cause__, httpx.HTTPError):
+            return False
+        message = str(exc)
+        match = _HTTP_STATUS_RE.search(message)
+        if match:
+            return int(match.group(1)) in _VISION_FALLBACK_STATUS_CODES
+        lowered = message.lower()
+        if _NON_FALLBACK_STATUS_RE.search(lowered) or any(
+            token in lowered for token in _NON_FALLBACK_ERROR_TOKENS
+        ):
+            return False
+        return any(token in lowered for token in _VISION_FALLBACK_ERROR_TOKENS)
+
+    def _execute_chat_stream(
+        self,
+        url: str,
+        body: dict[str, Any],
+        stream_callback: Callable[[str], None] | None,
+    ) -> tuple[str, dict[str, Any]]:
         try:
             chunks: list[str] = []
             usage: dict[str, Any] = {}
@@ -237,15 +378,15 @@ class LLMComposerClient:
                         partial_text = "".join(chunks).strip()
                         if partial_text:
                             stream_callback(partial_text)
-            self.last_response_text = "".join(chunks).strip()
-            self.last_metadata = {
+            response_text = "".join(chunks).strip()
+            metadata: dict[str, Any] = {
                 "request_id": request_id,
                 "response_model": response_model,
                 "usage": usage,
                 "streamed": True,
                 "stream_event_count": event_count,
             }
-            return self.last_response_text
+            return response_text, metadata
         except LLMError:
             raise
         except (httpx.HTTPError, json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
@@ -275,7 +416,7 @@ class LLMComposerClient:
                     "name": ref.name,
                     "type": ref.content_type,
                     "preview": ref.preview,
-                    "content": format_reference_for_prompt(ref.content, max_ref_chars),
+                    "content": _describe_reference_for_prompt(ref, max_ref_chars),
                 }
                 for ref in references
             ],

@@ -35,6 +35,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "ignore_reference": "ctrl+alt+i",
         "toggle_overlay": "ctrl+alt+o",
         "recopy_prompt": "ctrl+alt+c",
+        "capture_screen_region": "ctrl+alt+s",
     },
     "asr": {
         "provider": "openai_compatible",
@@ -75,6 +76,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "preserve_chinese": True,
         "skip_without_references": True,
         "max_reference_prompt_chars": 1000,
+        "enable_vision": False,
         "custom_headers": {},
     },
     "prompt": {
@@ -87,6 +89,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "capture_files": True,
         "capture_html": True,
         "capture_urls": True,
+        "capture_images": True,
         "max_chars": 20000,
         "dedupe": True,
         "show_toast": True,
@@ -100,6 +103,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "confirm_before_paste": True,
         "save_history": True,
         "export_directory": "",
+        "image_reference_format": "path",
     },
     "privacy": {
         "local_logs": True,

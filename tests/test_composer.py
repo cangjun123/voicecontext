@@ -77,3 +77,47 @@ def test_template_single_pass_preserves_braces_in_references_and_uppercase_ref_m
         UppercaseRewriter(),
     )
     assert output == "Inspect const tpl = '{{timestamp}} {{references}}'; and {{transcript}} literal"
+
+
+def test_composer_expands_screenshot_references_across_output_formats() -> None:
+    img_path = r"C:\Users\dell\AppData\Roaming\VoiceContext\captures\s1\region_1.png"
+    session = VoiceSession(source_app="chrome.exe")
+    session.add_speech("对比一下这个界面和代码", 0, 900)
+    session.add_reference(
+        img_path,
+        source_process="chrome.exe",
+        source_window="Dashboard",
+        content_type="screenshot",
+        captured_at_ms=500,
+        image_path=img_path,
+        image_width=820,
+        image_height=460,
+    )
+    session.add_reference("button { overflow: hidden; }", content_type="code", captured_at_ms=700)
+
+    class Rewriter:
+        def rewrite(self, transcript, timeline, references):
+            return "对照 [ref_1] 修复 [ref_2] 的截断问题"
+
+    composer = RuleComposer()
+    plain = composer.compose(
+        session,
+        ComposeOptions(target="codex_cli", use_llm=True, image_reference_format="path"),
+        Rewriter(),
+    )
+    assert plain == f"对照 {img_path} 修复 button {{ overflow: hidden; }} 的截断问题"
+
+    cursor_fmt = composer.compose(
+        session,
+        ComposeOptions(target="codex_cli", use_llm=True, image_reference_format="at_path"),
+        Rewriter(),
+    )
+    assert cursor_fmt == f"对照 @{img_path} 修复 button {{ overflow: hidden; }} 的截断问题"
+
+    md_fmt = composer.compose(
+        session,
+        ComposeOptions(target="claude_code", use_llm=True, image_reference_format="markdown"),
+        Rewriter(),
+    )
+    assert "![screenshot 820×460](C:/Users/dell/AppData/Roaming/VoiceContext/captures/s1/region_1.png)" in md_fmt
+    assert "Dimensions: 820×460" in md_fmt

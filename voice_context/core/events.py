@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
-
-ContentType = Literal["file", "code", "error", "log", "url", "text"]
+ContentType = Literal["file", "code", "error", "log", "url", "text", "screenshot"]
 
 _FULLWIDTH_TRAILING_PUNCT = frozenset("，。！？；：、）】》」』”’")
 
@@ -67,21 +67,44 @@ class ReferenceEvent:
     source_process: str | None = None
     source_window: str | None = None
     transcript_at_capture: str = ""
+    image_path: str | None = None
+    image_width: int = 0
+    image_height: int = 0
 
     def __post_init__(self) -> None:
         if not self.preview:
-            self.preview = " ".join(self.content.strip().split())[:120]
+            if self.content_type == "screenshot":
+                dims = (
+                    f"{self.image_width}×{self.image_height}"
+                    if self.image_width > 0 and self.image_height > 0
+                    else ""
+                )
+                raw_path = (self.image_path or self.content).strip()
+                first_line = raw_path.splitlines()[0].strip() if raw_path else ""
+                basename = Path(first_line).name if first_line else ""
+                parts = [part for part in (dims, basename) if part]
+                self.preview = (
+                    " · ".join(parts)[:120]
+                    if parts
+                    else " ".join(self.content.strip().split())[:120]
+                )
+            else:
+                self.preview = " ".join(self.content.strip().split())[:120]
         if not self.name:
             self.name = self._default_name()
 
     def _default_name(self) -> str:
+        if self.content_type == "screenshot":
+            if self.image_width > 0 and self.image_height > 0:
+                return f"screenshot {self.image_width}×{self.image_height}"
+            return "screenshot"
         if self.content_type == "file":
             return self.content.strip().splitlines()[0].rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
         labels = {"code": "selected code", "error": "error", "log": "log", "url": "URL"}
         return labels.get(self.content_type, self.preview[:36] or self.id)
 
     def to_dict(self, include_content: bool = True) -> dict[str, Any]:
-        data = {
+        data: dict[str, Any] = {
             "type": "reference",
             "id": self.id,
             "capturedAtMs": self.captured_at_ms,
@@ -92,8 +115,14 @@ class ReferenceEvent:
             "sourceWindow": self.source_window,
             "transcriptAtCapture": self.transcript_at_capture,
         }
+        if self.image_width > 0:
+            data["imageWidth"] = self.image_width
+        if self.image_height > 0:
+            data["imageHeight"] = self.image_height
         if include_content:
             data["content"] = self.content
+            if self.image_path:
+                data["imagePath"] = self.image_path
         return data
 
 
@@ -134,6 +163,9 @@ def event_from_dict(data: dict[str, Any]) -> TimelineEvent:
             source_process=data.get("sourceProcess"),
             source_window=data.get("sourceWindow"),
             transcript_at_capture=data.get("transcriptAtCapture", ""),
+            image_path=data.get("imagePath"),
+            image_width=int(data.get("imageWidth", 0) or 0),
+            image_height=int(data.get("imageHeight", 0) or 0),
         )
     return SessionEvent(
         type=event_type or "unknown",

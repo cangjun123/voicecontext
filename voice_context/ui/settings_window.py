@@ -259,6 +259,7 @@ class SettingsWindow(QDialog):
             "ignore_reference": "Ignore last capture",
             "toggle_overlay": "Show / hide overlay",
             "recopy_prompt": "Recopy last prompt",
+            "capture_screen_region": "Capture screen region",
         }
         for key, label in labels.items():
             row = QWidget()
@@ -462,6 +463,7 @@ class SettingsWindow(QDialog):
         ref_limit_spin.setSingleStep(200)
         ref_limit_spin.setSpecialValueText(tr("Unlimited (send full reference)"))
         form.addRow("Reference prompt limit", ref_limit_spin)
+        form.addRow("Use vision model for 2+ screenshots", self._check("llm.enable_vision"))
         self.llm_headers = QPlainTextEdit(json.dumps(self._value("llm.custom_headers"), indent=2))
         self.llm_headers.setMaximumHeight(90)
         self.llm_headers.textChanged.connect(lambda: self._validate_json_field(self.llm_headers))
@@ -501,6 +503,7 @@ class SettingsWindow(QDialog):
             ("capture_during_session", "Capture clipboard changes during a session"),
             ("capture_text", "Capture plain text"), ("capture_files", "Capture file paths"),
             ("capture_html", "Convert HTML to plain text"), ("capture_urls", "Capture URLs"),
+            ("capture_images", "Capture clipboard images (screenshots)"),
             ("dedupe", "Deduplicate content"), ("show_toast", "Show capture feedback"),
             ("restore_original", "Preserve clipboard before output"),
             ("sensitive_warning", "Warn about sensitive content"),
@@ -521,6 +524,17 @@ class SettingsWindow(QDialog):
         ]
         for key, label in items:
             form.addRow(label, self._check(f"output.{key}"))
+        form.addRow(
+            "Image reference format",
+            self._combo(
+                "output.image_reference_format",
+                [
+                    ("path", "Plain file path (Codex CLI / Claude Code)"),
+                    ("at_path", "@file path (Cursor)"),
+                    ("markdown", "Markdown image link"),
+                ],
+            ),
+        )
         form.addRow("Markdown export directory", self._line("output.export_directory", placeholder="Defaults to Documents\\VoiceContext"))
         return page
 

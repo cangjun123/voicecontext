@@ -733,3 +733,82 @@ def test_controller_reuses_aliyun_asr_key_only_for_aliyun_llm_urls(
         == ""
     )
     controller.shutdown()
+
+
+def test_controller_screenshot_clipboard_and_region_capture_lifecycle(
+    qtbot, qapp, monkeypatch, tmp_path
+) -> None:
+    from PySide6.QtGui import QColor, QImage
+    from voice_context.input.screen_capture import encode_qimage_png
+
+    config = ConfigStore(tmp_path / "config.json")
+    config.set("advanced.start_minimized", False)
+    config.set("general.language", "en")
+    config.set("asr.streaming_partial", False)
+    config.set("output.copy_to_clipboard", False)
+    config.set("output.image_reference_format", "at_path")
+    config.save()
+
+    restored_hwnds: list[int] = []
+    monkeypatch.setattr(application, "ConfigStore", lambda: config)
+    monkeypatch.setattr(application, "SecretStore", MemorySecrets)
+    monkeypatch.setattr(
+        application, "SessionStore", lambda: SessionStore(tmp_path / "history.sqlite3")
+    )
+    monkeypatch.setattr(application, "set_startup", lambda enabled: None)
+    monkeypatch.setattr(application.HotkeyManager, "register", lambda self, hotkeys: [])
+    monkeypatch.setattr(application, "AudioCapture", lambda _cfg: FakeAudio(tmp_path))
+    monkeypatch.setattr(application.VoiceContextController, "_engine", lambda self: FakeASR())
+    monkeypatch.setattr(
+        application,
+        "get_foreground_info",
+        lambda: application.ForegroundInfo(process="Code.exe", title="Editor", pid=424242, hwnd=77711),
+    )
+    monkeypatch.setattr(
+        application,
+        "get_window_info_at_point",
+        lambda x, y, ignore_pid=0: application.ForegroundInfo(
+            process="chrome.exe", title="Bug Page", pid=515151, hwnd=88822
+        ),
+    )
+    monkeypatch.setattr(
+        application,
+        "activate_window",
+        lambda hwnd: restored_hwnds.append(hwnd) or True,
+    )
+
+    controller = application.VoiceContextController(qapp, FakeSingleInstance())
+    controller.start_session()
+    qtbot.waitUntil(lambda: controller._session.state == application.SessionState.LISTENING)
+
+    # 1. Clipboard screenshot capture + undo removes file from disk
+    clip_img = QImage(200, 120, QImage.Format.Format_RGB32)
+    clip_img.fill(QColor("#336699"))
+    png_bytes, sha = encode_qimage_png(clip_img)
+    controller._clipboard_image_captured(png_bytes, sha, 200, 120, "SnippingTool.exe", "Snip")
+    assert len(controller._session.references) == 1
+    clip_saved_path = Path(controller._session.references[0].image_path)
+    assert clip_saved_path.is_file()
+
+    controller.undo_reference()
+    assert len(controller._session.references) == 0
+    assert not clip_saved_path.exists()
+
+    # 2. Region screenshot capture restores target window focus and materializes @path
+    controller._region_return_hwnd = 77711
+    controller._region_was_overlay_visible = True
+    region_img = QImage(360, 240, QImage.Format.Format_RGB32)
+    region_img.fill(QColor("#28a175"))
+    controller._on_region_captured(region_img, 400, 300)
+    assert restored_hwnds == [77711]
+    assert len(controller._session.references) == 1
+    region_ref = controller._session.references[0]
+    assert region_ref.content_type == "screenshot"
+    assert region_ref.source_process == "chrome.exe"
+    region_path = Path(region_ref.image_path)
+    assert region_path.is_file()
+
+    controller.finish_session()
+    qtbot.waitUntil(lambda: controller._session.state == application.SessionState.PROMPT_READY)
+    assert f"@{region_path}" in controller._session.final_prompt
+    controller.shutdown()

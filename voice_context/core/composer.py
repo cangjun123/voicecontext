@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Protocol
 
 from .events import ReferenceEvent, SpeechEvent
@@ -21,6 +22,7 @@ class ComposeOptions:
     use_llm: bool = False
     preserve_chinese: bool = True
     source_app: str = ""
+    image_reference_format: str = "path"
 
 
 class RuleComposer:
@@ -55,8 +57,37 @@ class RuleComposer:
         return "\n".join(lines)
 
     @staticmethod
-    def materialize_references(task: str, references: list[ReferenceEvent]) -> str:
-        by_id = {reference.id.lower(): reference.content for reference in references}
+    def format_reference_value(reference: ReferenceEvent, image_format: str = "path") -> str:
+        if reference.content_type == "screenshot":
+            raw_path = (reference.image_path or reference.content).strip()
+            if not raw_path:
+                return ""
+            if image_format == "at_path":
+                if raw_path.startswith('@"'):
+                    return raw_path
+                clean_path = raw_path[1:] if raw_path.startswith("@") else raw_path
+                if " " in clean_path:
+                    return f'@"{clean_path}"'
+                return f"@{clean_path}"
+            if image_format == "markdown":
+                posix_path = Path(raw_path).as_posix()
+                alt = (reference.name or reference.id).replace("[", "").replace("]", "")
+                if any(ch in posix_path for ch in (" ", "(", ")")):
+                    return f"![{alt}](<{posix_path}>)"
+                return f"![{alt}]({posix_path})"
+            return raw_path
+        return reference.content
+
+    @staticmethod
+    def materialize_references(
+        task: str,
+        references: list[ReferenceEvent],
+        image_format: str = "path",
+    ) -> str:
+        by_id = {
+            reference.id.lower(): RuleComposer.format_reference_value(reference, image_format)
+            for reference in references
+        }
         return re.sub(
             r"\[(ref_\d+)\]",
             lambda match: by_id.get(match.group(1).lower(), match.group(0)),
@@ -64,7 +95,11 @@ class RuleComposer:
             flags=re.IGNORECASE,
         )
 
-    def references_markdown(self, references: list[ReferenceEvent]) -> str:
+    def references_markdown(
+        self,
+        references: list[ReferenceEvent],
+        image_format: str = "path",
+    ) -> str:
         if not references:
             return "(No clipboard references captured.)"
         blocks: list[str] = []
@@ -73,11 +108,15 @@ class RuleComposer:
             if ref.source_process or ref.source_window:
                 details = " · ".join(filter(None, (ref.source_process, ref.source_window)))
                 source = f"\nSource: {details}"
+            dimensions = ""
+            if ref.content_type == "screenshot" and ref.image_width > 0 and ref.image_height > 0:
+                dimensions = f"\nDimensions: {ref.image_width}×{ref.image_height}"
+            body = self.format_reference_value(ref, image_format)
             language = self._code_fence_language(ref)
-            fence = self._fence_for(ref.content)
+            fence = self._fence_for(body)
             blocks.append(
-                f"[{ref.id}] {ref.name} ({ref.content_type}){source}\n"
-                f"{fence}{language}\n{ref.content}\n{fence}"
+                f"[{ref.id}] {ref.name} ({ref.content_type}){source}{dimensions}\n"
+                f"{fence}{language}\n{body}\n{fence}"
             )
         return "\n\n".join(blocks)
 
@@ -85,7 +124,7 @@ class RuleComposer:
     def _code_fence_language(ref: ReferenceEvent) -> str:
         if ref.content_type == "url":
             return "text"
-        if ref.content_type in {"error", "log", "file", "text"}:
+        if ref.content_type in {"error", "log", "file", "text", "screenshot"}:
             return "text"
         return ""
 
@@ -107,13 +146,20 @@ class RuleComposer:
                 timeline=self.timeline_text(session),
                 references=session.references,
             ).strip() or task
-        task = self.materialize_references(task, session.references)
+        task = self.materialize_references(
+            task,
+            session.references,
+            image_format=options.image_reference_format,
+        )
         template = options.custom_template or DEFAULT_TEMPLATES.get(
             options.target, DEFAULT_TEMPLATES["generic_markdown"]
         )
         values = {
             "task": task,
-            "references": self.references_markdown(session.references),
+            "references": self.references_markdown(
+                session.references,
+                image_format=options.image_reference_format,
+            ),
             "transcript": session.transcript,
             "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
             "source_app": options.source_app or session.source_app,

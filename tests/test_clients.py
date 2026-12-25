@@ -303,6 +303,105 @@ def test_custom_http_applies_reference_prompt_limit_and_strict_bailian_host_matc
     assert ref.content == long_content
 
 
+def test_llm_vision_gates_on_two_screenshots_and_falls_back_on_http_400(
+    monkeypatch, tmp_path
+) -> None:
+    from PySide6.QtGui import QColor, QImage
+
+    img1_path = tmp_path / "chart.png"
+    img2_path = tmp_path / "dialog.png"
+    big1 = QImage(1600, 900, QImage.Format.Format_RGB32)
+    big1.fill(QColor("#225588"))
+    assert big1.save(str(img1_path), "PNG")
+    big2 = QImage(640, 480, QImage.Format.Format_RGB32)
+    big2.fill(QColor("#883322"))
+    assert big2.save(str(img2_path), "PNG")
+
+    ref1 = ReferenceEvent(
+        "ref_1",
+        300,
+        str(img1_path),
+        content_type="screenshot",
+        source_process="chrome.exe",
+        image_path=str(img1_path),
+        image_width=1600,
+        image_height=900,
+    )
+    ref2 = ReferenceEvent(
+        "ref_2",
+        900,
+        str(img2_path),
+        content_type="screenshot",
+        source_process="app.exe",
+        image_path=str(img2_path),
+        image_width=640,
+        image_height=480,
+    )
+
+    sent_payloads: list[dict] = []
+
+    def healthy_stream(method, url, **kwargs):
+        sent_payloads.append(kwargs["json"])
+        return FakeStreamResponse(
+            [
+                {"id": "req-vis", "model": "vl-1", "choices": [{"delta": {"content": "对比 [ref_1] 与 [ref_2]"}}]},
+                "[DONE]",
+            ]
+        )
+
+    monkeypatch.setattr("voice_context.llm.client.httpx.stream", healthy_stream)
+    client = LLMComposerClient(
+        {
+            "provider": "openai_compatible",
+            "base_url": "https://host/v1",
+            "model": "vl-1",
+            "enable_vision": True,
+        },
+        "key",
+    )
+
+    # Single screenshot stays pure text even with enable_vision=True (zero upload latency)
+    client.rewrite("看这张图", "timeline", [ref1])
+    single_content = sent_payloads[-1]["messages"][1]["content"]
+    assert isinstance(single_content, str)
+    assert str(img1_path) not in single_content
+    assert "local screenshot (1600x900)" in single_content
+    assert not client.last_metadata.get("vision_used")
+
+    # Two screenshots send multimodal image_url parts
+    out = client.rewrite("把曲线图和弹窗对比一下", "timeline", [ref1, ref2])
+    assert out == "对比 [ref_1] 与 [ref_2]"
+    multi_content = sent_payloads[-1]["messages"][1]["content"]
+    assert isinstance(multi_content, list)
+    image_parts = [part for part in multi_content if part.get("type") == "image_url"]
+    assert len(image_parts) == 2
+    assert image_parts[0]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert client.last_metadata["vision_used"] is True
+    assert client.last_metadata["vision_image_count"] == 2
+
+    # Text-only endpoint returning HTTP 400 automatically retries as pure text without failing
+    calls = {"count": 0}
+
+    def rejecting_vision_stream(method, url, **kwargs):
+        calls["count"] += 1
+        user_content = kwargs["json"]["messages"][1]["content"]
+        if isinstance(user_content, list):
+            return FakeStreamResponse({"error": "image_url unsupported"}, status_code=400)
+        return FakeStreamResponse(
+            [
+                {"id": "req-fb", "model": "text-coder", "choices": [{"delta": {"content": "回退结果 [ref_1] [ref_2]"}}]},
+                "[DONE]",
+            ]
+        )
+
+    monkeypatch.setattr("voice_context.llm.client.httpx.stream", rejecting_vision_stream)
+    fb_out = client.rewrite("对比两张图", "timeline", [ref1, ref2])
+    assert fb_out == "回退结果 [ref_1] [ref_2]"
+    assert calls["count"] == 2
+    assert client.last_metadata["vision_used"] is False
+    assert client.last_metadata["vision_fallback"] is True
+
+
 def test_openai_root_urls_gain_v1_prefix(monkeypatch, tmp_path) -> None:
     observed = []
 
